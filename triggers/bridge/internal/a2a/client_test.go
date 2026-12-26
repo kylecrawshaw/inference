@@ -55,7 +55,7 @@ func TestSendRoundTrip(t *testing.T) {
 		t.Errorf("X-User-Id = %q", user)
 	}
 	if version != "1.0" {
-		t.Errorf("A2A-Version = %q, kagent 1.0 refuses anything else", version)
+		t.Errorf("A2A-Version = %q, kagent 1.x refuses anything else", version)
 	}
 	got := agent.got
 	if got == nil || got.Message == nil {
@@ -82,7 +82,7 @@ func TestSendRoundTrip(t *testing.T) {
 }
 
 // pausedAgent answers the first message with a tool approval pause, the shape
-// kagent 1.0.2 emits (go/api/a2a/hitl.go), and records what it is sent next.
+// kagent 1.1.0 emits (go/api/a2a/hitl.go), and records what it is sent next.
 type pausedAgent struct {
 	a2asrv.RequestHandler
 	mu      sync.Mutex

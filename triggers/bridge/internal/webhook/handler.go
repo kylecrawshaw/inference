@@ -6,7 +6,9 @@
 // Both return the Session's contextId and task id as JSON. Add ?wait=true to
 // hold the request open until the agent finishes and get its answer back.
 // An Idempotency-Key header (or X-Request-Id) becomes the A2A message id, so a
-// retried delivery does not start a second Session.
+// retried delivery does not start a second Session. A retried ?wait=true
+// delivery whose first run is still going gets 202 {"status":"running"} with
+// its taskId once kagent has waited 30 seconds for it.
 package webhook
 
 import (
@@ -137,6 +139,14 @@ func (h *Handler) send(w http.ResponseWriter, r *http.Request, ns, agent, prompt
 	}
 	h.Log.Info("webhook dispatch", "agent", ns+"/"+agent, "trigger", meta["trigger"], "rule", meta["rule"], "wait", req.Wait)
 	res, err := h.Dispatch(r.Context(), req)
+	if req.Wait && a2a.IsReplayWaitExpired(err) {
+		// A repeated Idempotency-Key: kagent 1.1.0 waited 30 seconds for the
+		// first delivery's run, which goes on. Nothing failed and nothing ran
+		// twice, so this is the answer a delivery without wait gets.
+		h.Log.Info("webhook replay still running", "agent", ns+"/"+agent, "task_id", a2a.ReplayTaskID(err))
+		writeJSON(w, http.StatusAccepted, replayRunning{Status: "running", TaskID: a2a.ReplayTaskID(err)})
+		return
+	}
 	if err != nil {
 		h.Log.Error("webhook dispatch failed", "agent", ns+"/"+agent, "error", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -147,6 +157,12 @@ func (h *Handler) send(w http.ResponseWriter, r *http.Request, ns, agent, prompt
 		status = http.StatusOK
 	}
 	writeJSON(w, status, res)
+}
+
+// replayRunning answers a repeated delivery whose first run has not finished.
+type replayRunning struct {
+	Status string `json:"status"`
+	TaskID string `json:"taskId,omitempty"`
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

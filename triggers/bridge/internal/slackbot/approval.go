@@ -86,7 +86,7 @@ func (h *Handler) approvalBlocks(agent, requester string, res *a2a.Result, hando
 		b.WriteString(escape(hint) + "\n")
 	}
 	ids := make([]string, 0, len(ap.Tools))
-	clipped := false
+	clipped, signIn := false, false
 	for i, t := range ap.Tools {
 		ids = append(ids, t.ID)
 		if len(ap.Tools) > 1 {
@@ -101,7 +101,16 @@ func (h *Handler) approvalBlocks(agent, requester string, res *a2a.Result, hando
 			}
 			b.WriteString(" ```" + escape(strings.ReplaceAll(clip(args, maxArgsLen), "```", strings.Repeat("'", 3))) + "```")
 		}
+		if e := t.URLElicitation; e != nil {
+			// kagent 1.1.0: the call waits on a sign-in link, and approving it
+			// tells kagent the person finished there.
+			signIn = true
+			fmt.Fprintf(&b, "\n    :key: `%s` asks you to sign in first: %s", escape(e.Server), slackLink(e.URL, "open the link"))
+		}
 		b.WriteString("\n")
+	}
+	if signIn {
+		b.WriteString("_Open the link and finish there before you approve: approving tells the agent you did._\n")
 	}
 	full := strings.TrimSpace(b.String())
 	if len([]rune(full)) > maxTextLen {
@@ -130,8 +139,14 @@ func (h *Handler) approvalBlocks(agent, requester string, res *a2a.Result, hando
 	reject := slack.NewButtonBlockElement(ActionReject, string(val), slack.NewTextBlockObject(slack.PlainTextType, "Reject", false, false))
 	reject.Style = slack.StyleDanger
 	buttons := []slack.BlockElement{approve, reject}
+	if signIn {
+		approve.Text.Text = "I signed in, continue"
+	}
 	if len(ap.Tools) > 1 {
 		approve.Text.Text, reject.Text.Text = "Approve all", "Reject all"
+		if signIn {
+			approve.Text.Text = "I signed in, approve all"
+		}
 		buttons = append(buttons, slack.NewButtonBlockElement(ActionDecideEach, string(val),
 			slack.NewTextBlockObject(slack.PlainTextType, "Submit choices", false, false)))
 	}
@@ -714,6 +729,17 @@ func compactJSON(v any) string {
 }
 
 // escape neutralises what Slack would treat as markup (mentions, links).
+// slackLink writes u as a Slack link, labelled when label is set. The
+// characters that end a link or start its label are percent-encoded, so the
+// URL cannot change what the message shows.
+func slackLink(u, label string) string {
+	u = strings.NewReplacer("<", "%3C", ">", "%3E", "|", "%7C", " ", "%20").Replace(u)
+	if label == "" {
+		return "<" + u + ">"
+	}
+	return "<" + u + "|" + escape(label) + ">"
+}
+
 func escape(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }

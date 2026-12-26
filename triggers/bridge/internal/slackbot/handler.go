@@ -269,7 +269,7 @@ func (h *Handler) turn(ctx context.Context, in Inbound, root, agent, text string
 			h.slackWarn("thread title", in.Channel, err)
 		}
 	}
-	h.Log.Info("slack message", "agent", agent, "channel", in.Channel, "thread", root, "continuing", req.ContextID != "")
+	h.Log.Info("slack message", "agent", agent, "channel", in.Channel, "thread", root, "continuing", req.ContextID != "", "message_id", req.MessageID)
 
 	// Show that the agent is working, in DMs and channel threads alike, and
 	// clear it once the reply (or the error) is posted.
@@ -324,6 +324,10 @@ func (h *Handler) route(channel, text string, known *thread) (string, string) {
 }
 
 func (h *Handler) format(agent string, res *a2a.Result) string {
+	if res.State == "TASK_STATE_AUTH_REQUIRED" && res.Elicitation != nil {
+		_, name, _ := splitRef(agent)
+		return h.elicitationText(res.Elicitation) + "\n_— " + name + "_"
+	}
 	body := toMrkdwn(strings.TrimSpace(res.Text))
 	switch res.State {
 	case "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED":
@@ -345,6 +349,24 @@ func (h *Handler) format(agent string, res *a2a.Result) string {
 	}
 	_, name, _ := splitRef(agent)
 	return body + "\n_— " + name + "_"
+}
+
+// elicitationText shows a kagent 1.1.0 URL elicitation: an MCP server needs
+// the person to open a link, usually to sign in. It is built from the typed
+// fields alone, so the link appears once and the server is the name kagent
+// has it configured under, never one the server chose. The bot has no button
+// that tells kagent the person finished; a message in the thread that is not
+// a decision declines the request, and kagent gives the model its text as the
+// reason.
+func (h *Handler) elicitationText(e *a2a.Elicitation) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, ":key: `%s` asks you to open a link to continue: %s\n\n", escape(e.Server), slackLink(e.URL, ""))
+	b.WriteString(":raised_hand: The agent is waiting for that sign-in.")
+	if h.Config.UIURL != "" {
+		b.WriteString(" When you are done, continue the run in the kagent UI: " + h.Config.UIURL + ".")
+	}
+	b.WriteString(" A reply in this thread declines the request instead, and the agent gets your reply as the reason.")
+	return b.String()
 }
 
 func (h *Handler) help() string {

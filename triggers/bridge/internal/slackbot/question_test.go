@@ -12,7 +12,7 @@ import (
 )
 
 // askPayload is an ask_user_request with a single choice, a multi choice and
-// a free-text question, as kagent v1.0.2 sends it.
+// a free-text question, as kagent v1.1.0 sends it.
 func askPayload() map[string]any {
 	return map[string]any{
 		"type": "ask_user_request",

@@ -235,7 +235,7 @@ func (f *fakeKagent) SendMessage(_ context.Context, req *a2atypes.SendMessageReq
 		return &a2atypes.Task{ID: req.Message.TaskID, ContextID: req.Message.ContextID, Status: a2atypes.TaskStatus{State: a2atypes.TaskStateCompleted},
 			Artifacts: []*a2atypes.Artifact{{Parts: a2atypes.ContentParts{a2atypes.NewTextPart("resumed")}}}}, nil
 	}
-	if f.state == a2atypes.TaskStateInputRequired && f.approval != nil {
+	if (f.state == a2atypes.TaskStateInputRequired || f.state == a2atypes.TaskStateAuthRequired) && f.approval != nil {
 		status := a2atypes.NewMessage(a2atypes.MessageRoleAgent, a2atypes.NewTextPart("Allow these calls?"))
 		status.Extensions = []string{a2a.HITLExtensionURI}
 		status.Metadata = map[string]any{a2a.HITLExtensionURI: f.approval}

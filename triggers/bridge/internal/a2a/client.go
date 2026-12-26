@@ -1,6 +1,6 @@
 // Package a2a sends messages to kagent Agents over the A2A JSON-RPC binding.
 //
-// kagent 1.0 serves one JSON-RPC endpoint per Agent at
+// kagent 1.x serves one JSON-RPC endpoint per Agent at
 // POST {gateway}/agents/{namespace}/{name}. A message without a contextId
 // starts a new Session, and kagent deduplicates on messageId, so callers that
 // derive the id from their input (an Event UID, a webhook delivery id) get
@@ -11,8 +11,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,7 +23,7 @@ import (
 )
 
 // protocolVersion is sent as the A2A-Version header. A request without it is
-// treated as A2A 0.3, which kagent 1.0 refuses with JSON-RPC error -32009.
+// treated as A2A 0.3, which kagent 1.x refuses with JSON-RPC error -32009.
 const protocolVersion = "1.0"
 
 // HITLExtensionURI is kagent's human-in-the-loop A2A extension. A client that
@@ -34,7 +36,15 @@ const (
 	hitlToolApprovalResponse = "tool_approval_response"
 	hitlAskUserRequest       = "ask_user_request"
 	hitlAskUserResponse      = "ask_user_response"
+	// hitlURLElicitationRequest asks the person to open a link out of band,
+	// such as an MCP server's sign-in page (kagent 1.1.0, MCP URL mode
+	// elicitation). It is carried by an auth-required status.
+	hitlURLElicitationRequest = "url_elicitation_request"
 )
+
+// replayWaitExpired is the reason kagent 1.1.0 gives when a blocking send
+// repeats a messageId whose run is still going after 30 seconds.
+const replayWaitExpired = "KAGENT_REPLAY_WAIT_EXPIRED"
 
 // Client talks to the kagent A2A gateway.
 type Client struct {
@@ -74,6 +84,19 @@ type PendingTool struct {
 	CallID string         `json:"call_id,omitempty"`
 	Name   string         `json:"name"`
 	Args   map[string]any `json:"args,omitempty"`
+	// URLElicitation is set when the call waits on a sign-in link (kagent
+	// 1.1.0): approving the call tells kagent the person finished there.
+	URLElicitation *Elicitation `json:"url_elicitation,omitempty"`
+}
+
+// Elicitation asks the person to open a link outside the conversation, such
+// as an MCP server's sign-in page. Server is the name the MCP server is
+// configured under in kagent, never the name it reports about itself.
+type Elicitation struct {
+	ID      string `json:"id"`
+	Server  string `json:"server"`
+	Message string `json:"message,omitempty"`
+	URL     string `json:"url"`
 }
 
 // Approval is a pause for tool approval, read from an input-required task.
@@ -150,6 +173,10 @@ type Result struct {
 	// Question is set when the task paused on ask_user and the request could
 	// be read. Approval and Question are never both set.
 	Question *Question `json:"question,omitempty"`
+	// Elicitation is set when the task paused auth-required on one sign-in
+	// link the person must open (kagent 1.1.0 URL elicitation). A link that
+	// is not safe to show is dropped, and the pause then reads as text only.
+	Elicitation *Elicitation `json:"elicitation,omitempty"`
 	// Files are the file parts of the run's artifacts: bytes to upload, or a
 	// link to pass on.
 	Files []File `json:"files,omitempty"`
@@ -202,10 +229,72 @@ type rpcError struct {
 }
 
 func (e *rpcError) err(agent string) error {
+	return &RPCError{Agent: agent, Code: e.Code, Message: e.Message, Data: e.Data}
+}
+
+// RPCError is a JSON-RPC error an Agent's endpoint returned. Data holds the
+// A2A error details, among them a google.rpc.ErrorInfo whose metadata carries
+// kagent's own reason (KAGENT_SEND_NOT_ACCEPTED, KAGENT_REPLAY_WAIT_EXPIRED).
+type RPCError struct {
+	Agent   string
+	Code    int
+	Message string
+	Data    json.RawMessage
+}
+
+func (e *RPCError) Error() string {
 	if len(e.Data) > 0 && string(e.Data) != "null" {
-		return fmt.Errorf("a2a %s: rpc error %d: %s (%s)", agent, e.Code, e.Message, strings.TrimSpace(string(e.Data)))
+		return fmt.Sprintf("a2a %s: rpc error %d: %s (%s)", e.Agent, e.Code, e.Message, strings.TrimSpace(string(e.Data)))
 	}
-	return fmt.Errorf("a2a %s: rpc error %d: %s", agent, e.Code, e.Message)
+	return fmt.Sprintf("a2a %s: rpc error %d: %s", e.Agent, e.Code, e.Message)
+}
+
+// Meta returns key from the metadata of the error's ErrorInfo details, or ""
+// when it has none. a2a-go sends the details as a list; a single object is
+// read too.
+func (e *RPCError) Meta(key string) string {
+	type detail struct {
+		Metadata map[string]string `json:"metadata"`
+	}
+	var list []detail
+	if json.Unmarshal(e.Data, &list) != nil {
+		var one detail
+		if json.Unmarshal(e.Data, &one) != nil {
+			return ""
+		}
+		list = []detail{one}
+	}
+	for _, d := range list {
+		if v := d.Metadata[key]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// IsReplayWaitExpired reports kagent 1.1.0's answer to a blocking send that
+// repeats a messageId whose run has not settled after 30 seconds: the message
+// was accepted earlier and the run goes on (KAGENT_REPLAY_WAIT_EXPIRED). It is
+// not a failure; ReplayTaskID names the task to read later.
+func IsReplayWaitExpired(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpc *RPCError
+	if errors.As(err, &rpc) && rpc.Meta("reason") == replayWaitExpired {
+		return true
+	}
+	return strings.Contains(err.Error(), replayWaitExpired)
+}
+
+// ReplayTaskID returns the task id kagent puts in a KAGENT_REPLAY_WAIT_EXPIRED
+// error, or "" when the error carries none.
+func ReplayTaskID(err error) string {
+	var rpc *RPCError
+	if !IsReplayWaitExpired(err) || !errors.As(err, &rpc) {
+		return ""
+	}
+	return rpc.Meta("taskId")
 }
 
 type rpcResponse struct {
@@ -413,11 +502,14 @@ func summarise(ev a2a.Event) *Result {
 			parts = []string{text(v.Status.Message.Parts)}
 		}
 		res.Text = strings.Join(parts, "\n")
-		if v.Status.State == a2a.TaskStateInputRequired {
+		switch v.Status.State {
+		case a2a.TaskStateInputRequired:
 			res.Approval = parseApproval(v.Status.Message)
 			if res.Approval == nil {
 				res.Question = parseQuestion(v.Status.Message)
 			}
+		case a2a.TaskStateAuthRequired:
+			res.Elicitation = parseElicitation(v.Status.Message)
 		}
 		res.Paused = pausedHandoffs(v.Artifacts)
 		res.Files = files(v.Artifacts)
@@ -492,12 +584,62 @@ func parseApproval(m *a2a.Message) *Approval {
 	if len(a.Tools) == 0 {
 		return nil
 	}
-	for _, t := range a.Tools {
+	for i, t := range a.Tools {
 		if t.ID == "" {
 			return nil // a decision names every call by id
 		}
+		// Keep the call, which still needs a decision, but never its link
+		// when it is not safe to show.
+		if e := t.URLElicitation; e != nil && validElicitationURL(e.URL) != nil {
+			a.Tools[i].URLElicitation = nil
+		}
 	}
 	return a
+}
+
+// parseElicitation reads a url_elicitation_request from the status message
+// of an auth-required task, or returns nil when the pause is anything else,
+// malformed, or its link is not safe to show.
+func parseElicitation(m *a2a.Message) *Elicitation {
+	if m == nil {
+		return nil
+	}
+	raw, ok := m.Metadata[HITLExtensionURI].(map[string]any)
+	if !ok || raw["type"] != hitlURLElicitationRequest {
+		return nil
+	}
+	enc, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var e Elicitation
+	if json.Unmarshal(enc, &e) != nil || e.ID == "" || validElicitationURL(e.URL) != nil {
+		return nil
+	}
+	return &e
+}
+
+// validElicitationURL is kagent 1.1.0's ValidateElicitationURL
+// (go/api/a2a/hitl.go): a link is shown only when it is https, or http on a
+// loopback host, and has a host and no user info, which would let it read as
+// another host.
+func validElicitationURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("URL elicitation URL is invalid: %w", err)
+	}
+	if parsed.Hostname() == "" || parsed.User != nil {
+		return fmt.Errorf("URL elicitation URL needs a host and no user info")
+	}
+	switch parsed.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if host := parsed.Hostname(); host == "localhost" || net.ParseIP(host).IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("URL elicitation URL must use https, or http on a loopback host")
 }
 
 // parseQuestion reads an ask_user_request from the status message of a

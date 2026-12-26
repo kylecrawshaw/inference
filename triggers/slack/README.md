@@ -137,6 +137,21 @@ a tool or an MCP server: the bot lists whatever kagent reports.
   task from kagent, and posts its buttons as `coder` in place of the
   concierge's reply. The decision goes to `coder`; the thread stays with the
   concierge.
+- **Which hand-offs get buttons.** Since kagent 1.1.0 a hand-off with
+  `invoke_agent` no longer asks the other agent for a typed approval request.
+  An agent on the Claude or Codex harness (`coder`, today the only hand-off
+  target) sends one anyway, so its buttons appear in the thread. An agent on
+  the kagent runtime pauses with text only: the bot posts the handing-off
+  agent's reply, and the call is approved in the kagent UI.
+- **A call that waits on a sign-in link.** On kagent 1.1.0 an MCP server can
+  ask the person to open a link (MCP URL elicitation), usually to sign in.
+  When that happens in the same pause as other calls, the call's row shows
+  which server asks (the name kagent has it configured under) and the link,
+  and **Approve** reads **I signed in, continue** (**I signed in, approve all**
+  for several calls): approving such a call tells kagent the person finished
+  at the link, and the call runs again. Open the link before you click. A link
+  that is not `https`, or `http` on a loopback host, or that carries a user
+  name, is never shown (kagent's own `ValidateElicitationURL` rule).
 - If the pause can't be read as an approval or a question, the reply shows the
   pause's own text, says the agent is waiting for your input, and links the
   kagent UI (`uiURL`).
@@ -147,7 +162,7 @@ a tool or an MCP server: the bot lists whatever kagent reports.
   `https://kagent.dev/extensions/hitl/v1` extension in `A2A-Extensions`, and
   answers with a `tool_approval_response` on the same task and context, as
   described in kagent's `docs/architecture/human-in-the-loop.md` (checked
-  against v1.0.2).
+  against v1.1.0).
 
 ### Agent questions
 
@@ -253,6 +268,15 @@ rolls the bot.
   in-memory maps (duplicate events, pending free-text questions) are per pod. Keep `replicas: 1`, or move the map to a store.
   Approval buttons carry their own state, so a pending approval still works
   after a restart.
+- **An agent that waits for a sign-in.** When a run pauses on one sign-in link
+  alone (kagent 1.1.0 `auth-required` with a `url_elicitation_request`), the
+  bot posts which server asks and the link, once, and points to the kagent UI
+  to continue after signing in; the bot has no button for that yet. Replying
+  in the thread declines the request instead, and kagent gives the agent your
+  reply as the reason, so you can send it another way.
+- **Retry sends a new message.** kagent 1.1.0 returns the earlier task when a
+  `messageId` repeats in a Session, so each **Retry** press adds `/retry-N` to
+  the id the bot derives; the run is really asked again.
 - **Formatting.** Agents answer in Markdown; the bot converts headings, bold
   and links to Slack's mrkdwn and signs each reply with the agent's name.
 - **Who is answering.** Each answer is posted under the agent's name
@@ -282,7 +306,7 @@ against a fake Slack and a real A2A server (a2a-go's JSON-RPC handler, the one
 kagent's gateway uses), including streaming, cancel, approvals, questions,
 files and restarts. Nothing here has met a live Slack workspace or a real
 kagent pause yet, so the first real run is the test of the manifest, the
-scopes, Slack's streaming messages and the payloads kagent 1.0.2 sends.
+scopes, Slack's streaming messages and the payloads kagent 1.1.0 sends.
 
 Checklist for that first run:
 
@@ -298,3 +322,9 @@ Checklist for that first run:
 - Send a follow-up while the agent works; restart the bot pod mid-thread and
   reply again; let a pending approval time out across a restart.
 - A long answer, a shared CSV, `new` in a thread and `/agents`.
+- With the GitHub connector on, `code: add a line to the README in
+  <owner>/<repo>`: the concierge hands off to `coder`, and the Approve and
+  Reject buttons for `create_branch` appear in the thread.
+- Make a turn fail (stop the model key for a moment), then press Retry twice:
+  each press runs the question again, and the bot log shows three different
+  message IDs.
